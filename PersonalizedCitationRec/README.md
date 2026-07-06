@@ -1,195 +1,178 @@
-# Personalized Citation Recommendation
+# PersonalizedCitationRec
 
-Personalized citation recommendation system using a Cross-Encoder re-ranker with author profile (P_u) and in-document citation context (Ĉ<t).
+**Personalized Citation Recommendation** — WSDM 2027 submission pipeline.
 
-Targeting **WSDM 2027**.
-
----
-
-## Overview
-
-Two key additions over a standard Cross-Encoder baseline:
-
-1. **Author Profile (P_u)** — Past papers by the writing author, embedded with SPECTER2 and fused into the Cross-Encoder via cross-attention.
-2. **Sequential Citation Context (Ĉ<t)** — Citations accumulated so far in the document, also embedded and fused to capture intra-document coherence.
-
-Both signals are injected through a gated cross-attention layer (Flamingo-style gate initialized to 0), so the model degrades gracefully to a standard CE when no context is available.
+Proposes a 4-stage cascade that integrates **author profiles (P_u)** and **accumulated in-document citations (Ĉ<t)** into a cross-encoder re-ranker via gated cross-attention.
 
 ---
 
-## Architecture
+## Pipeline Overview
 
 ```
-Query (c_t) + Candidate (title + abstract)
-        ↓
-   MiniLM-L6 Cross-Encoder
-        ↓
-     [CLS] vector (384-dim)
-        ↓  Q
-   Cross-Attention  ←  K/V: [P_u papers | Ĉ<t papers]  (SPECTER2, 768-dim → MLP → 384-dim)
-        ↓
-   Gate (tanh, init=0) + Residual + LayerNorm
-        ↓
-   Linear → score
+Query (paper abstract + citation context)
+        │
+        ▼  Stage 1 — FAISS Retrieval (top-150)
+        │   semantic_scholar_retrieval.py
+        │   fetch_author_profiles.py
+        │
+        ▼  Stage 2 — Graph Expansion (150 → 225)
+        │   graph_expansion.py  +  graph_loader.py
+        │
+        ▼  Stage 3 — MLP 1st-stage Ranking (225 → 30)
+        │   3_mlp_reranker/  (13 features, listwise + pairwise loss)
+        │
+        ▼  Stage 4 — Personalized Cross-Encoder Re-rank (top-30)
+            4_cross_encoder/  (MiniLM-L6 + cross-attention gate)
 ```
 
-**Training loss**: ListwiseInfoNCE — softmax cross-entropy over (1 pos + K neg) pool per query.
+### Ablation Results (Recall@10, test set)
 
-**Scheduled Sampling**: gradually replaces ground-truth Ĉ<t with model predictions to reduce exposure bias.
+| Condition           | Recall@5 | Recall@10 | Recall@20 |
+|---------------------|----------|-----------|-----------|
+| MLP (Stage 3)       | 0.2186   | 0.2960    | —         |
+| CE Baseline         | 0.2344   | 0.3423    | 0.3904    |
+| CE + P_u            | 0.2533   | **0.3721**| 0.3951    |
+| CE + P_u + Ĉ<t      | TBD      | TBD       | TBD       |
+
+P_u alone yields **+8.7% Recall@10** over the CE baseline.
 
 ---
 
-## Pipeline
-
-```
-eval_dataset.json
-      │
-      ▼
-1. build_context.py        → citation_context_dataset.jsonl  (207k train / 16k test)
-      │
-      ▼
-2. build_profiles.py       → author_profiles.jsonl + author_map.json
-      │
-      ▼
-3. train.py                → checkpoints/best.pt
-      │
-      ├── eval.py          → single-condition evaluation
-      └── run_ablation.py  → 3-way ablation table
-```
-
----
-
-## Setup
-
-```bash
-pip install torch transformers faiss-cpu tqdm numpy
-```
-
-GPU 환경에서는 `faiss-cpu` 대신 `faiss-gpu` 권장.
-
----
-
-## Step 1 — Build Citation Context Dataset
-
-```bash
-python build_context.py \
-    --eval-json data/eval_dataset.json \
-    --candidates-jsonl data/candidates.jsonl \
-    --output-jsonl data/citation_context_dataset.jsonl \
-    --context-window 300
-```
-
-`eval_dataset.json`의 `full_text`에서 `[CITE:paper_id]` 패턴을 찾아 인용 문맥을 추출한다. 90/10 train/test split.
-
----
-
-## Step 2 — Build Author Profiles
-
-```bash
-python build_profiles.py \
-    --context-jsonl data/citation_context_dataset.jsonl \
-    --output-jsonl data/author_profiles.jsonl \
-    --author-map data/author_map.json \
-    --api-key YOUR_S2_API_KEY \
-    --rps 0.8
-```
-
-Semantic Scholar API를 통해 source paper의 저자 과거 논문을 수집한다. 중단 후 재실행 시 체크포인트에서 이어서 진행된다.
-
-**Author Weighting**: 1저자 weight=1, 2저자=0.5, 3저자=0.33 ... (1/rank) 가중 평균으로 P_u 구성 (dataset.py 내 구현).
-
----
-
-## Step 3 — Train
-
-```bash
-python train.py \
-    --context-jsonl data/citation_context_dataset.jsonl \
-    --profile-jsonl data/author_profiles.jsonl \
-    --candidates-jsonl data/candidates.jsonl \
-    --author-map data/author_map.json \
-    --output-dir checkpoints \
-    --epochs 10 \
-    --batch-size 4 \
-    --negs 15 \
-    --lr 2e-5 \
-    --device cuda
-```
-
-주요 인자:
-
-| 인자 | 기본값 | 설명 |
-|------|--------|------|
-| `--negs` | 15 | negative 수 (배치 크기 = 1 + negs) |
-| `--ss-start` | 3 | Scheduled Sampling 시작 에폭 |
-| `--ss-end` | 8 | Scheduled Sampling 최대 비율 도달 에폭 |
-| `--ss-max-ratio` | 0.5 | 최대 p_use_pred |
-| `--resume` | None | 체크포인트 경로 (이어서 학습) |
-
----
-
-## Step 4 — Evaluate (단일 조건)
-
-```bash
-python eval.py \
-    --checkpoint checkpoints/best.pt \
-    --eval-json data/eval_dataset.json \
-    --candidates-jsonl data/candidates.jsonl \
-    --profile-jsonl data/author_profiles.jsonl \
-    --author-map data/author_map.json \
-    --faiss-index data/candidates.index \
-    --id-mapping data/id_mapping.pkl \
-    --top-k 5 10 20 \
-    --device cuda
-```
-
----
-
-## Step 5 — Ablation Experiment (3-way)
-
-```bash
-python run_ablation.py \
-    --checkpoint checkpoints/best.pt \
-    --eval-json data/eval_dataset.json \
-    --candidates-jsonl data/candidates.jsonl \
-    --profile-jsonl data/author_profiles.jsonl \
-    --author-map data/author_map.json \
-    --faiss-index data/candidates.index \
-    --id-mapping data/id_mapping.pkl \
-    --top-k 5 10 20 \
-    --output-json results/ablation_results.json \
-    --device cuda
-```
-
-세 조건을 순서대로 실행하고 비교표를 출력한다:
-
-| Condition | Recall@5 | Recall@10 | NDCG@5 | NDCG@10 | MRR |
-|-----------|----------|-----------|--------|---------|-----|
-| Baseline  | — | — | — | — | — |
-| +P_u | — | — | — | — | — |
-| +P_u+Ĉ<t | — | — | — | — | — |
-
----
-
-## File Structure
+## Directory Structure
 
 ```
 PersonalizedCitationRec/
-├── build_context.py      # Step 1: citation context dataset 구축
-├── build_profiles.py     # Step 2: author profile 수집 (S2AG API)
-├── model.py              # PersonalizedCrossEncoder 모델 정의
-├── dataset.py            # PersonalizedCEDataset + SPECTER2 인코더
-├── train.py              # ListwiseInfoNCE 학습 루프
-├── eval.py               # Recall@K / NDCG@K / MRR 평가
-├── infer.py              # 추론 인터페이스
-└── run_ablation.py       # 3-way ablation 실험
+├── 1_retrieval/
+│   ├── semantic_scholar_retrieval.py   # S2 API retrieval client
+│   ├── build_context_from_eval.py      # Citation context extraction (70/15/15 split)
+│   └── fetch_author_profiles.py        # Author profile collection via S2 API
+│
+├── 2_graph_expansion/
+│   ├── types.py                        # Data types (RetrievalHit, CitationGraph, ...)
+│   ├── graph_expansion.py              # Forward/backward citation graph expansion
+│   └── graph_loader.py                 # citation_graph.zip loader
+│
+├── 3_mlp_reranker/
+│   ├── model.py                        # LinearReranker / MLPReranker (skip connection)
+│   ├── config.py                       # 13 feature names, hyperparameters
+│   ├── features.py                     # candidate dict → feature vector
+│   ├── dataset.py                      # IterableDataset for streaming JSONL
+│   ├── loss.py                         # Listwise + Pairwise combined loss
+│   ├── metrics.py                      # Recall@K, NDCG@K, MRR
+│   ├── splits.py                       # Group-aware train/val/test split
+│   ├── train.py                        # Training entry point
+│   └── save_predictions.py             # Generate predictions.jsonl for Stage 4
+│
+├── 4_cross_encoder/
+│   ├── model.py                        # PersonalizedCrossEncoder (gate init=0)
+│   ├── dataset.py                      # PersonalizedCEDataset + Ĉ<t prefix
+│   ├── train.py                        # ListwiseInfoNCE training
+│   ├── infer.py                        # Inference API
+│   └── eval.py                         # Recall@K / MRR / NDCG evaluation
+│
+└── 5_experiment/
+    ├── stage1_retrieve.py              # FAISS retrieval pipeline
+    ├── stage2_graph.py                 # Graph expansion pipeline
+    ├── stage3_rank.py                  # MLP 1st-stage ranking → top-30
+    ├── stage4_ce_ablation.py           # 3-way CE ablation (Baseline / +P_u / +P_u+Ĉ<t)
+    └── stage5_eval.py                  # Final metric aggregation and report
 ```
 
 ---
 
-## Key Design Choices
+## Model Architecture
 
-- **Gate init=0**: 학습 초반에는 순수 CE와 동일하게 동작하다가 P_u / Ĉ<t가 유효할 때 gate가 열리도록 학습됨 (Flamingo 방식).
-- **FAISS pre-filter**: 500k 후보 전체 CE scoring 대신 SPECTER2 ANN으로 1000개 pre-filter 후 CE re-rank.
-- **Cold start**: author profile이 없는 경우 state_mask=False로 cross-attention이 자동으로 무시됨.
-- **Temporal leakage 방지**: build_profiles.py에서 논문 작성 시점 이후 논문은 P_u에서 제외 필요 (TODO).
+### PersonalizedCrossEncoder (`4_cross_encoder/model.py`)
+
+```
+[CLS] c_t [SEP] candidate_title+abstract [SEP]
+    → MiniLM-L6-v2 (384-dim) → cls_vec
+
+P_u (author past papers, SPECTER2 768-dim)
+Ĉ<t (accumulated in-doc citations, SPECTER2 768-dim)
+    → MLP projection (768 → 384) + type embedding → kv_memory
+
+Cross-Attention: Q=cls_vec, K/V=kv_memory
+Gate (init=0):  fused = LN(cls_vec + tanh(gate) * attn_out)
+    → Linear → score
+```
+
+**Gate init=0 (Flamingo-style):** `tanh(0) = 0` so training starts identical to baseline CE.
+
+### Key Design Choices
+
+- **Author Profile (P_u):** SPECTER2 embeddings of author's past papers (up to 16), fetched from Semantic Scholar API
+- **Ĉ<t:** Accumulated citations within the same source paper, ordered by citation appearance (pre-computed prefix)
+- **ListwiseInfoNCE:** Softmax CE over 1 positive + 15 negatives per sample
+- **Group-aware split:** Papers (not queries) are split 70/15/15 to prevent data leakage
+
+---
+
+## Quick Start
+
+### 1. Collect Author Profiles
+
+```bash
+python 1_retrieval/fetch_author_profiles.py \
+    --context-jsonl data/citation_context_dataset.jsonl \
+    --output-jsonl  data/author_profiles.jsonl \
+    --api-key       $S2_API_KEY \
+    --rps           9
+```
+
+### 2. Build Citation Context Dataset
+
+```bash
+python 1_retrieval/build_context_from_eval.py \
+    --eval-json      data/eval_dataset.json \
+    --candidates-jsonl data/candidates.jsonl \
+    --output-jsonl   data/citation_context_dataset.jsonl \
+    --train-ratio    0.70 \
+    --val-ratio      0.15
+```
+
+### 3. Train Cross-Encoder
+
+```bash
+python 4_cross_encoder/train.py \
+    --context-jsonl   data/citation_context_dataset.jsonl \
+    --profile-jsonl   data/author_profiles.jsonl \
+    --candidates-jsonl data/candidates.jsonl \
+    --author-map      data/author_map.json \
+    --output-dir      checkpoints/ \
+    --epochs          5 \
+    --batch-size      4 \
+    --device          cuda
+```
+
+### 4. Run Ablation Evaluation
+
+```bash
+python 5_experiment/stage4_ce_ablation.py \
+    --input           results/step3_top30.jsonl \
+    --eval-json       data/eval_dataset.json \
+    --checkpoint      checkpoints/best.pt \
+    --candidates-jsonl data/candidates.jsonl \
+    --profile-jsonl   data/author_profiles.jsonl \
+    --author-map      data/author_map.json \
+    --top-k 5 10 20 \
+    --device cuda
+```
+
+---
+
+## Requirements
+
+```
+torch>=2.0
+transformers>=4.35
+faiss-gpu (or faiss-cpu)
+numpy>=1.24
+tqdm
+```
+
+---
+
+## Citation
+
+> To be submitted to WSDM 2027.

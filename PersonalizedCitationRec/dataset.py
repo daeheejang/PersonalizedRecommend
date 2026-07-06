@@ -6,12 +6,13 @@ candidates.jsonl (SPECTER2 임베딩 미리 계산) 를 읽어
 학습 배치를 구성한다.
 
 배치 구조 (한 샘플 = 1 positive + K-1 negatives):
-  input_ids      (K, seq_len)  — [CLS] c_t [SEP] paper_title+abs [SEP]
-  attention_mask (K, seq_len)
-  state_embeds   (K, N, 768)   — P_u + Ĉ<t SPECTER2 embeddings
-  state_types    (K, N)        — 0=profile 1=in-doc
-  state_mask     (K, N)        — True=유효
-  labels         (K,)          — 0 번이 positive (positive-first 방식)
+  query_input_ids      (K, seq_len)  — c_t 단독 (후보와 합치지 않음)
+  query_attention_mask (K, seq_len)
+  candidate_embeds     (K, 768)      — 후보마다 SPECTER2 key
+  state_embeds         (K, N, 768)   — P_u + Ĉ<t SPECTER2 embeddings
+  state_types          (K, N)        — 0=profile 1=in-doc
+  state_mask           (K, N)        — True=유효
+  labels               (K,)          — 0 번이 positive (positive-first 방식)
 
 scheduled_sampling:
   p_use_pred ∈ [0,1] 로 Ĉ<t를 ground-truth에서
@@ -273,10 +274,20 @@ class PersonalizedCEDataset(Dataset):
 
         state_embeds, state_types, state_mask = self._get_state(source_pid, gt_indoc)
 
+        pos_embed = self.specter.encode_paper(
+            {"title": cited_title, "abstract": cited_abs}
+        )
+        neg_embeds = [
+            self.specter.encode_paper(self.candidates[pid])
+            for pid in neg_ids
+        ]
+
         return {
             "query": context_text,
             "pos_text": pos_text,
             "neg_texts": neg_texts,
+            "pos_embed": pos_embed,        # (768,)
+            "neg_embeds": neg_embeds,      # list of (768,)
             "state_embeds": state_embeds,  # (N, 768)
             "state_types":  state_types,   # (N,)
             "state_mask":   state_mask,    # (N,)
@@ -287,29 +298,29 @@ class PersonalizedCEDataset(Dataset):
 
 def collate_fn(batch: List[Dict], model) -> Dict[str, torch.Tensor]:
     """
-    배치 내 모든 (query, pos+neg) 쌍을 토크나이즈하고 상태를 패딩한다.
+    배치 내 query + (pos+neg) 후보 key를 구성한다.
 
     출력 키:
-        input_ids, attention_mask : (B*(K), seq_len)   K = 1+neg_per_pos
-        state_embeds              : (B*(K), N, 768)
-        state_types               : (B*(K), N)
-        state_mask                : (B*(K), N)
-        labels                    : (B,)  항상 0 (positive-first)
+        query_input_ids, query_attention_mask : (B*(K), seq_len)
+        candidate_embeds                      : (B*(K), 768)
+        state_embeds                          : (B*(K), N, 768)
+        state_types                           : (B*(K), N)
+        state_mask                            : (B*(K), N)
+        labels                                : (B,)  항상 0 (positive-first)
     """
     K = 1 + len(batch[0]["neg_texts"])
     B = len(batch)
 
-    queries    = []
-    candidates = []
+    queries: List[str] = []
+    candidate_embeds_list: List[np.ndarray] = []
     for item in batch:
         q = item["query"]
-        # positive first, then negatives
-        for text in [item["pos_text"]] + item["neg_texts"]:
+        cand_embeds = np.stack([item["pos_embed"]] + item["neg_embeds"])  # (K, 768)
+        for _ in range(K):
             queries.append(q)
-            candidates.append(text)
+        candidate_embeds_list.append(cand_embeds)
 
-    # 토크나이즈
-    enc = model.tokenize(queries, candidates, max_length=512)
+    enc = model.tokenize_query(queries)
 
     # 상태 패딩: 배치 내 최대 N 맞추기
     max_n = max(item["state_embeds"].shape[0] for item in batch)
@@ -338,15 +349,20 @@ def collate_fn(batch: List[Dict], model) -> Dict[str, torch.Tensor]:
     state_types  = torch.tensor(np.concatenate(state_types_list,  axis=0))  # (B*K, N)
     state_mask   = torch.tensor(np.concatenate(state_mask_list,   axis=0))  # (B*K, N)
 
+    candidate_embeds = torch.tensor(
+        np.concatenate(candidate_embeds_list, axis=0).astype(np.float32)
+    )  # (B*K, 768)
+
     labels = torch.zeros(B, dtype=torch.long)   # positive은 항상 index 0
 
     return {
-        "input_ids":      enc["input_ids"],
-        "attention_mask": enc["attention_mask"],
-        "state_embeds":   state_embeds,
-        "state_types":    state_types,
-        "state_mask":     state_mask,
-        "labels":         labels,
-        "K":              K,
-        "B":              B,
+        "query_input_ids":      enc["input_ids"],
+        "query_attention_mask": enc["attention_mask"],
+        "candidate_embeds":     candidate_embeds,
+        "state_embeds":         state_embeds,
+        "state_types":          state_types,
+        "state_mask":           state_mask,
+        "labels":               labels,
+        "K":                    K,
+        "B":                    B,
     }

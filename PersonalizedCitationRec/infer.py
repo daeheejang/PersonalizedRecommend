@@ -164,18 +164,22 @@ class PersonalizedCEInfer:
         N = se.shape[1]
 
         all_scores: List[float] = []
+        scored_ids: List[str] = []
 
         for i in range(0, len(candidate_ids), self.batch_size):
-            chunk = candidate_ids[i : i + self.batch_size]
-            B = len(chunk)
-
-            queries  = [query] * B
-            cand_texts = [self._cand_text(self.candidates[pid]) for pid in chunk if pid in self.candidates]
-            chunk = [pid for pid in chunk if pid in self.candidates]
+            chunk = [pid for pid in candidate_ids[i : i + self.batch_size] if pid in self.candidates]
             if not chunk:
                 continue
+            B = len(chunk)
 
-            enc = self.model.tokenize(queries, cand_texts).to(self.device)
+            queries = [query] * B
+            cand_embeds = np.stack([
+                self.specter.encode_paper(self.candidates[pid])
+                for pid in chunk
+            ]).astype(np.float32)
+
+            enc = self.model.tokenize_query(queries).to(self.device)
+            cand_emb = torch.tensor(cand_embeds, device=self.device)
 
             # 상태를 배치 크기만큼 복사
             se_b = se.expand(B, -1, -1)
@@ -185,12 +189,14 @@ class PersonalizedCEInfer:
             scores = self.model(
                 enc["input_ids"], enc["attention_mask"],
                 se_b, st_b, sm_b,
+                cand_emb,
             )
             all_scores.extend(scores.cpu().tolist())
+            scored_ids.extend(chunk)
 
         # 상위 K 선택
         ranked = sorted(
-            zip(candidate_ids, all_scores),
+            zip(scored_ids, all_scores),
             key=lambda x: x[1],
             reverse=True,
         )[:top_k]

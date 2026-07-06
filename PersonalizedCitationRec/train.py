@@ -68,15 +68,20 @@ def train_epoch(
     total_loss = 0.0
 
     for step, batch in enumerate(loader):
-        input_ids      = batch["input_ids"]     .to(device)
-        attention_mask = batch["attention_mask"] .to(device)
-        state_embeds   = batch["state_embeds"]   .to(device)
-        state_types    = batch["state_types"]    .to(device)
-        state_mask     = batch["state_mask"]     .to(device)
+        query_input_ids      = batch["query_input_ids"]     .to(device)
+        query_attention_mask = batch["query_attention_mask"].to(device)
+        candidate_embeds     = batch["candidate_embeds"]    .to(device)
+        state_embeds         = batch["state_embeds"]        .to(device)
+        state_types          = batch["state_types"]         .to(device)
+        state_mask           = batch["state_mask"]          .to(device)
         B = batch["B"]
         K = batch["K"]
 
-        scores = model(input_ids, attention_mask, state_embeds, state_types, state_mask)
+        scores = model(
+            query_input_ids, query_attention_mask,
+            state_embeds, state_types, state_mask,
+            candidate_embeds,
+        )
         loss   = listwise_infonce_loss(scores, B, K, temperature)
 
         optimizer.zero_grad()
@@ -86,7 +91,7 @@ def train_epoch(
 
         total_loss += loss.item()
         if (step + 1) % 50 == 0:
-            print(f"  step {step+1}/{len(loader)}  loss={loss.item():.4f}  gate={model.gate.item():.4f}")
+            print(f"  step {step+1}/{len(loader)}  loss={loss.item():.4f}")
 
     return total_loss / len(loader)
 
@@ -101,15 +106,20 @@ def eval_epoch(
     model.eval()
     total_loss = 0.0
     for batch in loader:
-        input_ids      = batch["input_ids"]     .to(device)
-        attention_mask = batch["attention_mask"] .to(device)
-        state_embeds   = batch["state_embeds"]   .to(device)
-        state_types    = batch["state_types"]    .to(device)
-        state_mask     = batch["state_mask"]     .to(device)
+        query_input_ids      = batch["query_input_ids"]     .to(device)
+        query_attention_mask = batch["query_attention_mask"].to(device)
+        candidate_embeds     = batch["candidate_embeds"]    .to(device)
+        state_embeds         = batch["state_embeds"]        .to(device)
+        state_types          = batch["state_types"]         .to(device)
+        state_mask           = batch["state_mask"]          .to(device)
         B = batch["B"]
         K = batch["K"]
 
-        scores = model(input_ids, attention_mask, state_embeds, state_types, state_mask)
+        scores = model(
+            query_input_ids, query_attention_mask,
+            state_embeds, state_types, state_mask,
+            candidate_embeds,
+        )
         loss   = listwise_infonce_loss(scores, B, K, temperature)
         total_loss += loss.item()
 
