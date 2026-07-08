@@ -5,6 +5,13 @@ citation_context_dataset.jsonl + author_profiles.jsonl +
 candidates.jsonl (SPECTER2 임베딩 미리 계산) 를 읽어
 학습 배치를 구성한다.
 
+citation_context_dataset.jsonl 스키마 (build_context_from_eval.py 최신 출력):
+  representative_cited_paper_id : candidates 풀 안에서 고정 선택된 대표 논문 (없으면 null)
+  cited_paper_id                : representative_cited_paper_id 와 동일 (구형 호환용 미러 필드)
+  usable_for_training            : false 면 학습 정답을 만들 수 없는 citation part
+  citation_part_index            : source_paper_id 내 등장 순서 (0-based)
+구형 JSONL(위 필드가 없는 경우)은 cited_paper_id 단일 필드만으로 fallback 동작한다.
+
 배치 구조 (한 샘플 = 1 positive + K-1 negatives):
   input_ids      (K, seq_len)  — [CLS] c_t [SEP] paper_title+abs [SEP]
   attention_mask (K, seq_len)
@@ -16,6 +23,7 @@ candidates.jsonl (SPECTER2 임베딩 미리 계산) 를 읽어
 scheduled_sampling:
   p_use_pred ∈ [0,1] 로 Ĉ<t를 ground-truth에서
   모델 예측으로 교체하는 비율 조절
+  (이번 변경에서는 활성화하지 않음 — 기본값 0/None 유지)
 """
 
 import json
@@ -78,6 +86,41 @@ def load_candidates(path: str) -> Dict[str, Dict]:
             if pid:
                 cands[pid] = obj
     return cands
+
+
+# ── citation context row 해석 (신형/구형 스키마 공통) ──────────────────────────
+
+def _resolve_representative(ctx: Dict) -> Optional[str]:
+    """
+    이 citation part의 대표 논문 id를 반환한다.
+
+    신형 스키마(representative_cited_paper_id 필드 존재)를 우선 사용하고,
+    없으면 구형 스키마의 cited_paper_id로 fallback한다. 두 경우 모두 값이
+    None일 수 있다(신형 스키마에서 후보가 하나도 없는 citation part).
+    """
+    if "representative_cited_paper_id" in ctx:
+        return ctx["representative_cited_paper_id"]
+    return ctx.get("cited_paper_id")
+
+
+def _is_usable(ctx: Dict, representative: Optional[str], candidates: Dict[str, Dict]) -> bool:
+    """
+    이 citation part를 학습 샘플로 쓸 수 있는지 판정한다.
+
+    대표 논문이 없거나(None) candidates 풀에 실제로 존재하지 않으면 사용할 수
+    없다. usable_for_training 필드가 있으면 추가로 존중하되, candidates 존재
+    여부는 항상 직접 재확인한다(업스트림 플래그를 맹신하지 않음). 구형
+    스키마(usable_for_training 필드 없음)는 candidates 존재 여부만으로 판정한다
+    (기존 build_context.py가 항상 candidates에 있는 것만 cited_paper_id로
+    남겼으므로 이 조건만으로 기존 동작과 동일).
+    """
+    if representative is None:
+        return False
+    if representative not in candidates:
+        return False
+    if "usable_for_training" in ctx and not ctx["usable_for_training"]:
+        return False
+    return True
 
 
 # ── SPECTER2 인코더 ───────────────────────────────────────────────────────────
@@ -159,31 +202,68 @@ class PersonalizedCEDataset(Dataset):
         self.pred_embeds = pred_embeds or {}
 
         print("데이터 로딩 중 …")
-        self.contexts = load_jsonl(context_jsonl)
+        raw_contexts = load_jsonl(context_jsonl)
         self.profiles = load_author_profiles(profile_jsonl)
         self.candidates = load_candidates(candidates_jsonl)
         self.candidate_ids = list(self.candidates.keys())
         self.author_map = author_map or {}
 
-        # Ĉ<t: source_paper_id별 누적 인용 목록 (문서 내 순서 기반)
-        # contexts 순서 = 문서 내 인용 등장 순서라 가정
-        self._indoc_prefix: List[List[str]] = []  # idx → 이전 인용 pid 목록
-        seen: Dict[str, List[str]] = {}
-        for ctx in self.contexts:
+        # Ĉ<t: source_paper_id별 누적 인용 목록 (문서 내 순서 기반, oracle).
+        # raw_contexts 순서 = 문서 내 인용 등장 순서라고 가정한다(citation_part_index가
+        # 있으면 그 값으로 순서 무결성을 검증하고, 없으면 파일 순서를 그대로 신뢰한다).
+        #
+        # usable_for_training=false(대표 논문을 candidates 풀에서 찾지 못한 citation
+        # part)는 학습 샘플로 만들지 않고 history 누적에도 반영하지 않는다. 단, 이런
+        # part가 있어도 그 이후 usable한 citation part의 순서 자체는 깨지지 않는다
+        # (raw_contexts를 그대로 순회하며 건너뛸 뿐, 인덱스를 재계산하지 않음).
+        self.contexts: List[Dict] = []          # 학습에 실제로 쓰이는 usable row만
+        self._indoc_prefix: List[List[str]] = []  # self.contexts와 1:1 정렬
+
+        seen: Dict[str, List[str]] = {}        # source_pid -> 누적된 대표 논문 목록(중복 제거 안 함)
+        last_index: Dict[str, int] = {}        # source_pid -> 마지막으로 본 citation_part_index
+        n_unusable = 0
+
+        for ctx in raw_contexts:
             src = ctx["source_paper_id"]
-            prev = list(seen.get(src, []))          # 현재 인용 이전까지의 누적
+
+            # citation_part_index 순서 무결성 검증 (신형 스키마에 있을 때만)
+            if "citation_part_index" in ctx:
+                idx_val = ctx["citation_part_index"]
+                if src in last_index and idx_val < last_index[src]:
+                    raise ValueError(
+                        f"citation_part_index가 감소했습니다 (source_paper_id={src!r}, "
+                        f"이전={last_index[src]}, 현재={idx_val}). "
+                        f"{context_jsonl} 이 문서 내 citation 등장 순서대로 정렬되어 "
+                        f"있는지 확인하세요 — 순서가 깨지면 Ĉ<t oracle history의 "
+                        f"leakage 방지 보장이 무너집니다."
+                    )
+                last_index[src] = idx_val
+
+            representative = _resolve_representative(ctx)
+            usable = _is_usable(ctx, representative, self.candidates)
+
+            # 현재 part를 history에 추가하기 "전"의 스냅샷 (self/future leakage 방지)
+            prev = list(seen.get(src, []))
+
+            if not usable:
+                n_unusable += 1
+                continue  # Dataset 샘플에서 제외, history에도 반영하지 않음
+
+            self.contexts.append(ctx)
             self._indoc_prefix.append(prev)
-            if src not in seen:
-                seen[src] = []
-            cited = ctx["cited_paper_id"]
-            if cited in self.candidates:            # candidates 풀 안에 있을 때만
-                seen[src].append(cited)
+            # 같은 논문이 여러 citation part의 대표로 반복돼도 중복 제거하지 않는다
+            # (교수님 요구사항: citation part마다 대표 논문 1개씩 그대로 누적).
+            seen[src] = seen.get(src, []) + [representative]
 
         # SPECTER2 인코더 (lazy init)
         self._specter: Optional[SPECTER2Encoder] = None
         self._specter_device = specter_device
 
-        print(f"contexts: {len(self.contexts):,}  authors: {len(self.profiles):,}  candidates: {len(self.candidates):,}")
+        print(
+            f"contexts: {len(raw_contexts):,} (usable: {len(self.contexts):,}, "
+            f"unusable(제외): {n_unusable:,})  authors: {len(self.profiles):,}  "
+            f"candidates: {len(self.candidates):,}"
+        )
         avg_indoc = sum(len(v) for v in self._indoc_prefix) / max(len(self._indoc_prefix), 1)
         print(f"평균 Ĉ<t 길이: {avg_indoc:.2f}")
 
@@ -263,7 +343,9 @@ class PersonalizedCEDataset(Dataset):
         ctx = self.contexts[idx]
         source_pid   = ctx["source_paper_id"]
         context_text = ctx["context_text"]
-        cited_pid    = ctx["cited_paper_id"]
+        # self.contexts는 __init__에서 이미 usable한 row만 필터링했으므로
+        # cited_pid는 항상 None이 아니고 candidates에 존재함이 보장된다.
+        cited_pid    = _resolve_representative(ctx)
         cited_title  = ctx.get("cited_title", "")
         cited_abs    = ctx.get("cited_abstract", "")
 
